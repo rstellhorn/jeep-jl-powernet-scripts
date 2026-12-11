@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # GUI Can data display using tkinter
 
-from tkinter import *
+import tkinter as tk
 import time
 import can
 import subprocess
@@ -27,6 +27,7 @@ parser.add_argument('--wide', '-w', action='store_true',
                     help='Widescreen monitor layout 1920x480')
 args = parser.parse_args()
 
+# Can Interface
 if args.vcan:
     canIHS = "vcan0"
     canC = "vcan1"
@@ -34,10 +35,46 @@ else:
     canIHS = "can0"
     canC = "can1"
 
+# Gauge geometry / Page layout
+if args.wide:
+    howmany = 5
+    gaugew = 284
+    gaugeh = 420
+    gaugeradius = 200
+    text_font    = ("Helvetica", 20, "bold")
+    tick_font    = ("Arial", 12, "bold")
+    value_font   = ("Helvetica", 16, "bold")
+    desc_font    = ("Helvetica", 12, "bold")
+    major_len    = 18
+    minor_len    = 11
+    label_inset  = 28
+    needle_width = 8
+    tick_width = 3
+    gaugemina = -230
+    gaugemaxa = 280
+else:
+    howmany = 6
+    gaugew = 180
+    gaugeh = 200
+    gaugeradius = 85
+    text_font    = ("Helvetica", 16, "bold")
+    tick_font    = ("Arial", 7, "bold")
+    value_font   = ("Helvetica", 10, "bold")
+    desc_font    = ("Helvetica", 8, "bold")
+    major_len    = 11
+    minor_len    = 7
+    label_inset  = 18
+    needle_width = 5
+    tick_width = 3
+    gaugemina = -230
+    gaugemaxa = 280
+
+
 # Initialize variables
 canFilter = list()
 shutting_down = False
-backgroundcolor = '#F0F0F0'
+backgroundcolor = 'black'
+textcolor = 'light grey'
 currentPage = 1
 cam = None
 dump = None
@@ -86,9 +123,12 @@ gaugelabels = []
 gaugeneedles = []
 gaugemins = []
 gaugemaxs = []
+gaugeyellows = []
+gaugereds = []
 oldtires = [0] * 4
 tirefillset = [None] * 4
 oldtranstemp = None
+gaugelastvalues = []      # [(last0, last1), ...]
 
 # UDS command variables
 diag = [0x10, 0x03]
@@ -230,13 +270,14 @@ def can36c_to_wgs84(x):
     return lat, lon
 
 # Display Functions
-def newrpm(lrpm):
+def newrpm(lrpm, gauge=None):
     global oldrpm
     if lrpm == 65535:
       lrpm = 0
     if lrpm != oldrpm:
       oldrpm = lrpm
-      updatetach()
+      if gauge is not None:
+          updategauge(gauge, lrpm)
       
 def newmph(lmph):
     if str(lmph) != text1label["text"]:
@@ -319,7 +360,7 @@ def newroll(lroll):
     global oldroll
     global filteredRoll
     FILTER = 0.05 # 0.10 = smoother, 0.25 = more responsive
-    filteredRoll += FILTER * ((lroll * -1) - filteredRoll)
+    filteredRoll += FILTER * ((lroll) - filteredRoll)
     if filteredRoll != oldroll:
        oldroll = filteredRoll
        updatehorizon()
@@ -342,11 +383,12 @@ def newcurrentgear(lcurrentgear):
         oldcurrentgear = lcurrentgear
         text4label["text"] = str(lcurrentgear)
 
-def newinputrpm(linputrpm):
+def newinputrpm(linputrpm, gauge=None):
     global oldinputrpm
     if oldinputrpm != linputrpm:
         oldinputrpm = linputrpm
-        updatetach()
+        if gauge is not None:
+            updategauge(gauge, linputrpm)
 
 def newbatterytemp(index, value):
     global oldbatterytemps
@@ -357,7 +399,7 @@ def newbatterytemp(index, value):
     if oldbatterytemps[index] != value:
         oldbatterytemps[index] = value
         validtemps = [t for t in oldbatterytemps if t > 0]
-        batterycanvas.itemconfig(
+        batteryframe.itemconfig(
             batterytexts[index],
             text=f"{value}°")
         low_t = 50
@@ -372,16 +414,16 @@ def newbatterytemp(index, value):
         if value > 109:
             color = "red"
         x = 20 + (index * 41)
-        batterycanvas.coords(
+        batteryframe.coords(
             batterybars[index],
             x,
             320 - height,
             x + 30,
             320)
-        batterycanvas.itemconfig(
+        batteryframe.itemconfig(
             batterybars[index],
             fill=color)
-        batterycanvas.coords(
+        batteryframe.coords(
             batterytexts[index],
             x + 22,
             305 - height)
@@ -517,115 +559,142 @@ def newtire(index,value):
         
 
 def updategauge(gauge, value, color=None):
-    index = gauge - 1
-    minimum = gaugemins[index]
-    maximum = gaugemaxs[index]
-    clipped = max(minimum, min(maximum, value))
-    angle = -210 + (240 * (clipped - minimum) / (maximum - minimum))
-    gaugecanvases[index].itemconfig(
-        gaugelabels[index], text=str(value))
-    gaugecanvases[index].coords(
-        gaugeneedles[index],
-        100, 87.5,
-        100 + 63 * math.cos(math.radians(angle)),
-        87.5 + 63 * math.sin(math.radians(angle)))
-    if color:
-        gaugecanvases[index].itemconfig(gaugeovals[index], fill=color)
-        gaugecanvases[index].itemconfig(gaugeneedles[index], fill="black")
+    """
+    Update a gauge needle (0-based).
+    Warning colour latches until BOTH needles are clear.
+    """
+    if isinstance(gauge, (list, tuple)):
+        g_num, n_idx = gauge[0], gauge[1]
     else:
-        if dark_mode is True:
-            gaugecanvases[index].itemconfig(gaugeovals[index], fill='grey')
+        g_num, n_idx = gauge, 0
+
+    if not (0 <= g_num < howmany) or n_idx not in (0, 1):
+        return
+
+    index = g_num
+
+    labels  = gaugelabels[index]
+    needles = gaugeneedles[index]
+    mins    = gaugemins[index]
+    maxs    = gaugemaxs[index]
+    yellows = gaugeyellows[index]
+    reds    = gaugereds[index]
+
+    if labels[n_idx] is None or needles[n_idx] is None:
+        return
+
+    # ----- geometry helpers -----
+    cx = gaugew / 2
+    cy = gaugeh / 2
+    half_w = gaugew / 2
+    half_h = gaugeh / 2
+
+    def edge_point(angle_deg, inset=0.0):
+        angle = math.radians(angle_deg)
+        dx = math.cos(angle)
+        dy = math.sin(angle)
+        tx = half_w / abs(dx) if abs(dx) > 1e-6 else float("inf")
+        ty = half_h / abs(dy) if abs(dy) > 1e-6 else float("inf")
+        t = min(tx, ty) - inset
+        return cx + t * dx, cy + t * dy
+
+    # ----- update this needle -----
+    minimum = mins[n_idx]
+    maximum = maxs[n_idx]
+
+    clipped = max(minimum, min(maximum, value))
+    angle = gaugemina + (gaugemaxa * (clipped - minimum) / (maximum - minimum))
+
+    gaugecanvases[index].itemconfig(labels[n_idx], text=str(value))
+    x_end, y_end = edge_point(angle, inset=0)
+    gaugecanvases[index].coords(needles[n_idx], cx, cy, x_end, y_end)
+
+    # Remember the latest value for this needle
+    last = list(gaugelastvalues[index])
+    last[n_idx] = value
+    gaugelastvalues[index] = tuple(last)
+
+    # ----- Decide face colour from BOTH needles -----
+    if color is not None:
+        face_color = color
+    else:
+        face_color = None
+        worst = 0          # 0=normal, 1=yellow, 2=red
+
+        for i in (0, 1):
+            if labels[i] is None:
+                continue
+            v = gaugelastvalues[index][i]
+            if v is None:
+                continue
+            y = yellows[i]
+            r = reds[i]
+
+            if r is not None and v >= r:
+                worst = max(worst, 2)
+            elif y is not None and v >= y:
+                worst = max(worst, 1)
+
+        if worst == 2:
+            face_color = "#FF4444"      # red
+            text_color = 'black'
+        elif worst == 1:
+            face_color = "#FFCC00"      # yellow
+            text_color = 'black'
         else:
-            gaugecanvases[index].itemconfig(gaugeovals[index], fill='white')
-        gaugecanvases[index].itemconfig(gaugeneedles[index], fill="red")
-        
+            face_color = backgroundcolor
+            text_color = textcolor
+
+    gaugecanvases[index].configure(bg=face_color)
+    gaugecanvases[index].itemconfigure('gauge_text', fill=text_color)
+
+    # Keep needle colours stable
+    if needles[0] is not None:
+        gaugecanvases[index].itemconfig(needles[0], fill="red")
+    if needles[1] is not None:
+        gaugecanvases[index].itemconfig(needles[1], fill="blue")
 
 def updatehorizon():
-    global oldtilt
-    global oldroll
-    cx = 100
-    cy = 87.5
-    pitchscale = 1.5
-    length = 75
-    p = max(-20, min(20, oldtilt)) # keep the line on the display
+    global oldtilt, oldroll
+
+    cx = gaugew / 2
+    cy = gaugeh / 2
+    half_w = gaugew / 2
+    half_h = gaugeh / 2
+
+    # How far the horizon line can move (keep it on screen)
+    pitchscale = min(half_h * 0.7 / 20, 2.0)   # scale so ±20° stays visible
+    length = min(half_w, half_h) * 0.95         # almost full width
+
+    p = max(-20, min(20, oldtilt))
     yc = cy - p * pitchscale
+
     theta = math.radians(oldroll)
     dx = length * math.cos(theta)
     dy = length * math.sin(theta)
+
     x1 = cx - dx
     y1 = yc + dy
     x2 = cx + dx
     y2 = yc - dy
+
+    # Colour based on the larger of pitch or roll
     angle = max(abs(oldtilt), abs(oldroll))
     if angle < 15:
         color = "lime"
     elif angle < 25:
-        color = "yellow"
+        color = "#FFCC00"      # yellow (matches other gauges)
     elif angle < 35:
         color = "orange"
     else:
-        color = "red"
-    horizoncanvas.coords(
-        horizonline,
-        x1, y1,
-        x2, y2
-    )
-    horizoncanvas.itemconfig(
-        horizonline,
-        fill=color
-    )
-    roundtilt=abs(round(oldtilt))
-    horizoncanvas.itemconfig(
-        pitchtext,
-        text=f"P:{roundtilt}°"
-    )
-    roundroll=abs(round(oldroll))
-    horizoncanvas.itemconfig(
-        rolltext,
-        text=f"R:{roundroll}°"
-    )
+        color = "#FF4444"      # red (matches other gauges)
 
-def updatetach():
-    global oldrpm
-    global oldinputrpm
-    cx = 100
-    cy = 87.5
-    radius = 85
-    deadband = 50
-    enginedeg = -210 + (oldrpm/7000.0)*240
-    inputdeg  = -210 + (oldinputrpm/7000.0)*240
-    engineangle = math.radians(enginedeg)
-    engx = cx + (radius-22)*math.cos(engineangle)
-    engy = cy + (radius-22)*math.sin(engineangle)
-    tachometer.coords(engineneedle,
-      cx,cy,
-      engx,engy)
-    inputangle = math.radians(inputdeg)
-    inx = cx + (radius-30)*math.cos(inputangle)
-    iny = cy + (radius-30)*math.sin(inputangle)
-    tachometer.coords(transneedle,
-      cx,cy,
-      inx,iny)
-    arc_engine = 360 - enginedeg
-    arc_input  = 360 - inputdeg
-    extent = arc_input - arc_engine
-    while extent > 180:
-        extent -= 360
-    while extent < -180:
-        extent += 360
-    rpmdiff = oldinputrpm - oldrpm
-    if rpmdiff > 50:
-        color = "green"
-    elif rpmdiff < -50:
-        color = "firebrick"
-    else:
-        color = "yellow"
-    tachometer.itemconfig(
-        tachometerarc,
-        start=arc_engine,
-        extent=extent,
-        outline=color,
-        width=10)
+    horizoncanvas.coords(horizonline, x1, y1, x2, y2)
+    horizoncanvas.itemconfig(horizonline, fill=color)
+
+    # Update the numeric readouts
+    horizoncanvas.itemconfig(pitchtext, text=f"{abs(round(oldtilt))}°")
+    horizoncanvas.itemconfig(rolltext,  text=f"{abs(round(oldroll))}°")
 
 def updatepackvoltages():
     global packavg
@@ -641,93 +710,93 @@ def updatepackvoltages():
 
 
 # list of can ID's and details to monitor in this order:
-# (ID, Channel, [("description", decoder, callback, (byte1, byte2), gauge, min, max)])
+# (ID, Channel, [("description", decoder, callback, (byte1, byte2), (gauge, needle), min, max, yellow warning, red warning)])
 monitorlist=[
     (0x2C2, canIHS,
-        [("Batt V", volt, newbattv, (2,), None, None, None)]),
+        [("Batt V", volt, newbattv, (2,), None, None, None, None, None)]),
 
     (0x02B, canC,
-        [("Roll", tilt, newroll, (0,1), None, None, None),
-         ("Tilt", tilt, newtilt, (2,3), None, None, None)]),
+        [("Roll", tilt, newroll, (0,1), None, None, None, None, None),
+         ("Tilt", tilt, newtilt, (2,3), None, None, None, None, None)]),
 
     (0x322, canIHS,
-        [("RPM", rpm, newrpm, (0,1), None, None, None),
-         ("MPH", mph, newmph, (2,3), None, None, None)]),
+        [("RPM", rpm, newrpm, (0,1), (4,0), 0, 7000, 6000, 7000),
+         ("MPH", mph, newmph, (2,3), None, None, None, None, None)]),
 
     (0x127, canC,
-        [("IAT", temp, newiat, (0,), None, 50, 250),
-         ("Coolant", temp, newcoolant, (1,), 1, 100, 300),
-         ("BARO", baro, newbaro, (2,), None, None, None)]),
+        [("IAT", temp, newiat, (0,), (3,1), 50, 250, None, None),
+         ("Coolant", temp, newcoolant, (1,), (0,0), 50, 300, 120, 250),
+         ("BARO", baro, newbaro, (2,), None, None, None, None, None)]),
 
     (0x13D, canC,
-        [("Oil Temp", temp, newoiltemp, (3,), 5, 100, 300),
-         ("Oil Pres", psi, newoilpres, (2,), 6, 0, 80)]),
+        [("Oil Temp", temp, newoiltemp, (3,), (0,1), 50, 300, 230, 250),
+         ("Oil Pres", psi, newoilpres, (2,), 1, 0, 80, None, None)]),
 
     (0x093, canC,
-        [("Gear", gear, newgear, (2,), None, None, None)]),
+        [("Gear", gear, newgear, (2,), None, None, None, None, None)]),
 
     (0x277, canC,
-        [("Transfer", xfer, newxfer, (0,), None, None, None)]),
+        [("Transfer", xfer, newxfer, (0,), None, None, None, None, None)]),
 
     (0x128, canC,
-        [("PS Temp", pstemp, newpstemp, (1,), 2, 50, 250)]),
+        [("PS Temp", pstemp, newpstemp, (1,), (3,0), 50, 250, 180, 200)]),
 
     (0x125, canC,
-        [("Trans T", transtemp, newtranstemp, (1,), 3, 100, 300)]),
+        [("Trans T", transtemp, newtranstemp, (1,), 2, 50, 300, 200, 250)]),
 
     (0x081, canC,
-        [("MAP", boost, newboost, (2,4), 4, -35, 35)]),
+        [("MAP", boost, newboost, (2,4), (5,1), -35, 35, None, None)]),
 
     (0x4A0, canC,
-        [("Temp1", temp, lambda v: newbatterytemp(0, v), (0,), None, None, None),
-         ("Temp2", temp, lambda v: newbatterytemp(1, v), (1,), None, None, None),
-         ("Temp3", temp, lambda v: newbatterytemp(2, v), (2,), None, None, None),
-         ("Temp4", temp, lambda v: newbatterytemp(3, v), (3,), None, None, None),
-         ("Temp5", temp, lambda v: newbatterytemp(4, v), (4,), None, None, None),
-         ("Temp6", temp, lambda v: newbatterytemp(5, v), (5,), None, None, None)]),
+        [("Temp1", temp, lambda v: newbatterytemp(0, v), (0,), None, None, None, None, None),
+         ("Temp2", temp, lambda v: newbatterytemp(1, v), (1,), None, None, None, None, None),
+         ("Temp3", temp, lambda v: newbatterytemp(2, v), (2,), None, None, None, None, None),
+         ("Temp4", temp, lambda v: newbatterytemp(3, v), (3,), None, None, None, None, None),
+         ("Temp5", temp, lambda v: newbatterytemp(4, v), (4,), None, None, None, None, None),
+         ("Temp6", temp, lambda v: newbatterytemp(5, v), (5,), None, None, None, None, None)]),
 
     (0x4A1, canC,
-        [("Temp7", temp, lambda v: newbatterytemp(6, v), (0,), None, None, None),
-         ("Temp8", temp, lambda v: newbatterytemp(7, v), (1,), None, None, None),
-         ("Temp9", temp, lambda v: newbatterytemp(8, v), (2,), None, None, None),
-         ("Temp10", temp, lambda v: newbatterytemp(9, v), (3,), None, None, None),
-         ("Temp11", temp, lambda v: newbatterytemp(10, v), (4,), None, None, None),
-         ("Temp12", temp, lambda v: newbatterytemp(11, v), (5,), None, None, None)]),
+        [("Temp7", temp, lambda v: newbatterytemp(6, v), (0,), None, None, None, None, None),
+         ("Temp8", temp, lambda v: newbatterytemp(7, v), (1,), None, None, None, None, None),
+         ("Temp9", temp, lambda v: newbatterytemp(8, v), (2,), None, None, None, None, None),
+         ("Temp10", temp, lambda v: newbatterytemp(9, v), (3,), None, None, None, None, None),
+         ("Temp11", temp, lambda v: newbatterytemp(10, v), (4,), None, None, None, None, None),
+         ("Temp12", temp, lambda v: newbatterytemp(11, v), (5,), None, None, None, None, None)]),
 
     (0x4A2, canC,
-        [("Temp13", temp, lambda v: newbatterytemp(12, v), (0,), None, None, None),
-         ("Temp14", temp, lambda v: newbatterytemp(13, v), (1,), None, None, None),
-         ("Temp15", temp, lambda v: newbatterytemp(14, v), (4,), None, None, None),
-         ("Temp16", temp, lambda v: newbatterytemp(15, v), (5,), None, None, None),
-         ("Temp17", temp, lambda v: newbatterytemp(16, v), (6,), None, None, None),
-         ("Temp18", temp, lambda v: newbatterytemp(17, v), (7,), None, None, None)]),
+        [("Temp13", temp, lambda v: newbatterytemp(12, v), (0,), None, None, None, None, None),
+         ("Temp14", temp, lambda v: newbatterytemp(13, v), (1,), None, None, None, None, None),
+         ("Temp15", temp, lambda v: newbatterytemp(14, v), (4,), None, None, None, None, None),
+         ("Temp16", temp, lambda v: newbatterytemp(15, v), (5,), None, None, None, None, None),
+         ("Temp17", temp, lambda v: newbatterytemp(16, v), (6,), None, None, None, None, None),
+         ("Temp18", temp, lambda v: newbatterytemp(17, v), (7,), None, None, None, None, None)]),
 
     (0x485, canC,
-        [("BatteryCurrent", batterycurrent, newbatterycurrent, (0,), None, None, None)]),
+        [("BatteryCurrent", batterycurrent, newbatterycurrent, (0,), None, None, None, None, None)]),
 
     (0x085, canC,
-        [("CurrentGear", curgear, newcurrentgear, (1,), None, None, None),
-         ("InputRPM", rpm, newinputrpm, (5,6), None, None, None)]),
+        [("CurrentGear", curgear, newcurrentgear, (1,), None, None, None, None, None),
+         ("InputRPM", rpm, newinputrpm, (5,6), (4,1), 0, 7000, None, None)]),
 
     (0x230, canIHS,
-        [("ACmode", acmode, newacmode, (0,), None, None, None),
-         ("UnknTemp", temp, newevaptemp, (1,), None, None, None),
-         ("Unknown", raw8, newrecirc, (3,), None, None, None)]),
+        [("ACmode", acmode, newacmode, (0,), None, None, None, None, None),
+         ("UnknTemp", temp, newevaptemp, (1,), None, None, None, None, None),
+         ("Unknown", raw8, newrecirc, (3,), None, None, None, None, None)]),
 
     (0x291, canC,
-        [("Dimmer", raw8, newdimmer, (6,), None, None, None)]),
+        [("Dimmer", raw8, newdimmer, (6,), None, None, None, None, None)]),
 
     (0x077, canC,
-        [("Ignition", raw8, newignition, (0,), None, None, None)]),
+        [("Ignition", raw8, newignition, (0,), None, None, None, None, None)]),
 
     (0x296, canC,
-        [("Tire1", tpsi, lambda v: newtire(0, v), (3,), None, None, None),
-         ("Tire2", tpsi, lambda v: newtire(1, v), (4,), None, None, None),
-         ("Tire3", tpsi, lambda v: newtire(2, v), (5,), None, None, None),
-         ("Tire4", tpsi, lambda v: newtire(3, v), (6,), None, None, None)]),
+        [("Tire1", tpsi, lambda v: newtire(0, v), (3,), None, None, None, None, None),
+         ("Tire2", tpsi, lambda v: newtire(1, v), (4,), None, None, None, None, None),
+         ("Tire3", tpsi, lambda v: newtire(2, v), (5,), None, None, None, None, None),
+         ("Tire4", tpsi, lambda v: newtire(3, v), (6,), None, None, None, None, None)]),
 
     (0x36C, canIHS,
-        [("GPS", can36c_to_wgs84, newgps, (), None, None, None)])
+        [("GPS", can36c_to_wgs84, newgps, (), None, None, None, None, None)])
     ]
 
 for canid in range(0x487, 0x49F):
@@ -737,20 +806,20 @@ for canid in range(0x487, 0x49F):
          [
           (f"Cell{basecell}", cellvoltage,
            lambda v, i=basecell: newcellvoltage(i, v),
-           (0,), None, None, None),
+           (0,), None, None, None, None, None),
           (f"Cell{basecell+1}", cellvoltage,
            lambda v, i=basecell+1: newcellvoltage(i, v),
-           (2,), None, None, None),
+           (2,), None, None, None, None, None),
           (f"Cell{basecell+2}", cellvoltage,
            lambda v, i=basecell+2: newcellvoltage(i, v),
-           (4,), None, None, None),
+           (4,), None, None, None, None, None),
           (f"Cell{basecell+3}", cellvoltage,
            lambda v, i=basecell+3: newcellvoltage(i, v),
-           (6,), None, None, None)
+           (6,), None, None, None, None, None)
          ]))
 
 
-# Button commands
+# tk.Button commands
 def maxac():
   maxaccmd = can.Message(data=[0x80, 0, 0, 0, 0, 0], is_extended_id=False, arbitration_id=0x342, channel=canIHS)
   bus.send(maxaccmd, timeout=1)
@@ -813,9 +882,9 @@ def togglePage(page):
     gaugeframe.pack_forget()
     acframe.pack_forget()
     batteryframe.pack_forget()
-    batterybutton.config(relief=RAISED, bg=backgroundcolor, activebackground=backgroundcolor)
-    acbutton.config(relief=RAISED, bg=backgroundcolor, activebackground=backgroundcolor)
-    cambutton.config(relief=RAISED, bg=backgroundcolor, activebackground=backgroundcolor)
+    #batterybutton.config(relief=RAISED, bg=backgroundcolor, activebackground=backgroundcolor)
+    #acbutton.config(relief=RAISED, bg=backgroundcolor, activebackground=backgroundcolor)
+    #cambutton.config(relief=RAISED, bg=backgroundcolor, activebackground=backgroundcolor)
     if page == currentPage: # Return to Gauge page
         currentPage = 1
         if cam:
@@ -823,15 +892,15 @@ def togglePage(page):
             cam = None
             if olddimmer == 0:
                 toggleDark()
-        gaugeframe.pack(side=TOP, fill="x")
+        gaugeframe.pack(side=tk.TOP, fill="x")
     elif page == 2: # Show Battery Page
         currentPage = 2
-        batteryframe.pack(side=TOP, fill="both", expand=True)
-        batterybutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
+        batteryframe.pack(side=tk.TOP, fill="both", expand=True)
+        #batterybutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
     elif page == 3: # Show AC Page
         currentPage = 3
-        acframe.pack(side=TOP, fill="both", expand=True)
-        acbutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
+        acframe.pack(side=tk.TOP, fill="both", expand=True)
+        #acbutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
     elif page == 4: # Show Camera
         try:
             cam = subprocess.Popen(["rpicam-vid", "-t", "0", "-f", "--width", "800", "--height", "480", "--rotation", "180", "--hdr", "-op", "200"])
@@ -844,58 +913,18 @@ def togglePage(page):
             if camstatus is None:
                 currentPage = 4
                 toggleDark()
-                cambutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
+                #cambutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
     else:
         currentPage = 1
-        gaugeframe.pack(side=TOP, fill="x")
+        gaugeframe.pack(side=tk.TOP, fill="x")
 
 def toggleDark():
     global dark_mode
     global backgroundcolor
-    if dark_mode == True and currentPage != 4:
+    if dark_mode == True:
         dark_mode = None
-        backgroundcolor = '#F0F0F0'
-        root.tk_setPalette(background=backgroundcolor, foreground='black',
-               activeBackground=backgroundcolor, activeForeground='black')
-        for children in gaugeframe.children.values():
-            children.itemconfigure('gauge', fill='white')
-        if currentPage == 2:
-            batterybutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
-        if currentPage == 3:
-            acbutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
-        if currentPage == 4:
-            cambutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
-        horizoncanvas.itemconfigure('gauge', fill='white')
-        tachometer.itemconfigure('gauge', fill='white')
-        batterycanvas.itemconfigure('text', fill='black')
     else:
         dark_mode = True
-        backgroundcolor = 'black'
-        root.tk_setPalette(background=backgroundcolor, foreground='white',
-               activeBackground=backgroundcolor, activeForeground='white')
-        for children in gaugeframe.children.values():
-            children.itemconfigure('gauge', fill='grey')
-        for b in (
-            batterybutton,
-            acbutton,
-            cambutton,
-            dumpbutton,
-            darkbutton,
-            quitbutton,
-            screenoffbutton,
-            ):
-            b.configure(bg=backgroundcolor, activebackground=backgroundcolor)
-        if currentPage == 2:
-            batterybutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
-        if currentPage == 3:
-            acbutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
-        if currentPage == 4:
-            cambutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
-        if dump:
-            dumpbutton.config(relief=SUNKEN, bg="yellow", activebackground="yellow")
-        horizoncanvas.itemconfigure('gauge', fill='grey')
-        tachometer.itemconfigure('gauge', fill='grey')
-        batterycanvas.itemconfigure('text', fill='white')
 
 
 # Subprocess functions - executes external commands
@@ -940,224 +969,224 @@ def quitprogram(): # Correctly and cleanly close this program
 
 # display configuration
 def setupgauges():
-    """Create gauges 1-6 from the gauge numbers in monitorlist."""
+    """Square gauges with optional second needle + yellow/red warning thresholds (0-based)."""
     gaugecanvases.clear()
     gaugeovals.clear()
     gaugelabels.clear()
     gaugeneedles.clear()
     gaugemins.clear()
     gaugemaxs.clear()
+    gaugeyellows.clear()
+    gaugereds.clear()
 
-    gaugeinfo = [None] * 6
+    # gaugeinfo[g] = [primary, secondary]
+    gaugeinfo = [ [None, None] for _ in range(howmany) ]
 
-    # Find the six gauge definitions directly in monitorlist.
+    cx = gaugew / 2
+    cy = gaugeh / 2
+    half_w = gaugew / 2
+    half_h = gaugeh / 2
+
+    def edge_point(angle_deg, inset=0.0):
+        angle = math.radians(angle_deg)
+        dx = math.cos(angle)
+        dy = math.sin(angle)
+        tx = half_w / abs(dx) if abs(dx) > 1e-6 else float("inf")
+        ty = half_h / abs(dy) if abs(dy) > 1e-6 else float("inf")
+        t = min(tx, ty) - inset
+        return cx + t * dx, cy + t * dy
+
+    # ---------- Collect definitions (0-based) ----------
     for canid, channel, signals in monitorlist:
-        for description, decoder, callback, decoder_args, gauge, minimum, maximum in signals:
-            if gauge is not None:
-                gaugeinfo[gauge - 1] = (description, minimum, maximum)
+        for item in signals:
+            description = item[0]
+            decoder     = item[1]
+            callback    = item[2]
+            decoder_args= item[3]
+            gauge       = item[4]
+            minimum     = item[5]
+            maximum     = item[6]
+            yellow      = item[7] if len(item) > 7 else None
+            red         = item[8] if len(item) > 8 else None
 
-    for number in range(1, 7):
-        description, minimum, maximum = gaugeinfo[number - 1]
+            if gauge is None:
+                continue
 
-        row = 1 if number <= 4 else 2
-        column = number if number <= 4 else number - 4
+            if isinstance(gauge, (list, tuple)):
+                g_num, n_idx = gauge[0], gauge[1]
+            else:
+                g_num, n_idx = gauge, 0
 
-        canvas = Canvas(gaugeframe, width=200, height=175)
-        canvas.grid(row=row, column=column)
+            if 0 <= g_num < howmany and n_idx in (0, 1):
+                gaugeinfo[g_num][n_idx] = (description, minimum, maximum, yellow, red)
 
-        cx = 100
-        cy = 87.5
-        radius = 85
+    # ---------- Create the canvases ----------
+    for number in range(howmany):          # 0 .. howmany-1
+        info = gaugeinfo[number]
+        primary = info[0]
+        secondary = info[1]
 
-        oval = canvas.create_oval(
-            cx-radius, cy-radius, cx+radius, cy+radius,
-            outline="black", fill="white", width=2, tags="gauge")
+        if primary is None and secondary is None:
+            continue
 
+        # Prefer primary for the scale, otherwise use secondary
+        if primary is not None:
+            description, minimum, maximum, yellow, red = primary
+        else:
+            description, minimum, maximum, yellow, red = secondary
+
+        if args.wide:
+            row = 1
+            column = number + 1
+        else:
+            row = 1 if number < 3 else 2
+            column = number + 1 if number < 3 else number - 2
+
+        canvas = tk.Canvas(gaugeframe, width=gaugew, height=gaugeh,
+                        bg=backgroundcolor, highlightthickness=0)
+        canvas.grid(row=row, column=column, padx=3, pady=3)
+
+        # Ticks
         divisions = 10
         for tick in range(divisions + 1):
-            angle = math.radians(-210 + tick * (240 / divisions))
-            x1 = cx + (radius - 6) * math.cos(angle)
-            y1 = cy + (radius - 6) * math.sin(angle)
-            inner = radius - (18 if tick % 2 == 0 else 12)
-            x2 = cx + inner * math.cos(angle)
-            y2 = cy + inner * math.sin(angle)
-            canvas.create_line(x1, y1, x2, y2, fill="black", width=2, tags="gauge_text")
+            angle = gaugemina + tick * (gaugemaxa / divisions)
+            x1, y1 = edge_point(angle, inset=1)
+            length = major_len if tick % 2 == 0 else minor_len
+            x2, y2 = edge_point(angle, inset=length)
+            canvas.create_line(x1, y1, x2, y2, fill=textcolor, width=tick_width, tags="gauge_text")
 
+        # Scale numbers
         for tick in range(0, divisions + 1, 2):
             value = minimum + (maximum - minimum) * tick / divisions
-            angle = math.radians(-210 + tick * (240 / divisions))
-            tx = cx + (radius - 32) * math.cos(angle)
-            ty = cy + (radius - 32) * math.sin(angle)
+            angle = gaugemina + tick * (gaugemaxa / divisions)
+            tx, ty = edge_point(angle, inset=label_inset)
             label = str(int(value)) if float(value).is_integer() else f"{value:.1f}"
-            canvas.create_text(tx, ty, text=label, fill="black",
-                               font=("Arial", 9, "bold"), tags="gauge_text")
+            canvas.create_text(tx, ty, text=label, fill=textcolor,
+                               font=tick_font, tags="gauge_text")
 
-        canvas.create_text(cx, 145, text=description,
-                           fill="black", font=("Helvetica", 13, "bold"), tags="gauge_text")
+        # Primary (left / red)
+        value_label = None
+        needle = None
+        min1 = max1 = y1 = r1 = None
 
-        value_label = canvas.create_text(cx, 105, text="",
-                                         fill="black", font=("Helvetica", 14, "bold"), tags="gauge_text")
+        if primary is not None:
+            desc1, min1, max1, y1, r1 = primary
 
-        needle = canvas.create_line(
-            cx, cy,
-            cx + (radius - 22) * math.cos(math.radians(-210)),
-            cy + (radius - 22) * math.sin(math.radians(-210)),
-            fill="red", width=3)
+            value_label = canvas.create_text(
+                cx - half_w * 0.35, cy + half_h * 0.62,
+                text="", fill=textcolor, font=value_font, tags="gauge_text")
 
+            canvas.create_text(
+                cx - half_w * 0.35, cy + half_h * 0.78,
+                text=desc1, fill=textcolor, font=desc_font, tags="gauge_text")
+
+            x_end, y_end = edge_point(gaugemina, inset=0)
+            needle = canvas.create_line(
+                cx, cy, x_end, y_end,
+                fill="red", width=needle_width, capstyle="round")
+
+        # Secondary (right / blue)
+        value_label2 = None
+        needle2 = None
+        min2 = max2 = y2 = r2 = None
+
+        if secondary is not None:
+            desc2, min2, max2, y2, r2 = secondary
+
+            value_label2 = canvas.create_text(
+                cx + half_w * 0.35, cy + half_h * 0.62,
+                text="", fill="light grey", font=value_font, tags="gauge_text")
+
+            canvas.create_text(
+                cx + half_w * 0.35, cy + half_h * 0.78,
+                text=desc2, fill="light grey", font=desc_font, tags="gauge_text")
+
+            x_end, y_end = edge_point(gaugemina, inset=0)
+            needle2 = canvas.create_line(
+                cx, cy, x_end, y_end,
+                fill="blue", width=max(3, needle_width - 3), capstyle="round")
+
+        # Store (index == gauge number because we are 0-based)
+        # ----- Store everything -----
         gaugecanvases.append(canvas)
-        gaugeovals.append(oval)
-        gaugelabels.append(value_label)
-        gaugeneedles.append(needle)
-        gaugemins.append(minimum)
-        gaugemaxs.append(maximum)
+        gaugelabels.append( (value_label, value_label2) )
+        gaugeneedles.append( (needle, needle2) )
+        gaugemins.append( (min1, min2) )
+        gaugemaxs.append( (max1, max2) )
+        gaugeyellows.append( (y1, y2) )
+        gaugereds.append( (r1, r2) )
+        gaugelastvalues.append( (None, None) )   # last known values
+        
+def setuphorizondisplay(parent, row, column):
+    """Artificial horizon matching the square gauge style."""
+    global horizoncanvas, horizonline, pitchtext, rolltext
 
-def setuphorizondisplay(parent, row, column): # artificial horizon for displaying tilt and roll
-    global horizoncanvas
-    global horizonline
-    global pitchtext
-    global rolltext
-    w = 200
-    h = 175
-    cx = w / 2
-    cy = h / 2
-    radius = 85
-    horizoncanvas = Canvas(
+    cx = gaugew / 2
+    cy = gaugeh / 2
+    half_w = gaugew / 2
+    half_h = gaugeh / 2
+
+    horizoncanvas = tk.Canvas(
         parent,
-        width=w,
-        height=h,
+        width=gaugew,
+        height=gaugeh,
+        bg=backgroundcolor,
+        highlightthickness=0
     )
-    horizoncanvas.grid(row=row, column=column)
-    horizoncanvas.create_oval( # outer circle
-        cx-radius,
-        cy-radius,
-        cx+radius,
-        cy+radius,
-        outline="black",
-        fill="white",
-        width=2,
-        tags="gauge"
-    )
-    for angle in range(-90, 91, 30): # roll tick marks
-        a = math.radians(angle - 90)
-        outer = radius
-        inner = radius - 8
-        if angle in (-90, 0, 90):
-            inner = radius - 14
-        x1 = cx + inner * math.cos(a)
-        y1 = cy + inner * math.sin(a)
-        x2 = cx + outer * math.cos(a)
-        y2 = cy + outer * math.sin(a)
+    horizoncanvas.grid(row=row, column=column, padx=3, pady=3)
+
+    def edge_point(angle_deg, inset=0.0):
+        angle = math.radians(angle_deg)
+        dx = math.cos(angle)
+        dy = math.sin(angle)
+        tx = half_w / abs(dx) if abs(dx) > 1e-6 else float("inf")
+        ty = half_h / abs(dy) if abs(dy) > 1e-6 else float("inf")
+        t = min(tx, ty) - inset
+        return cx + t * dx, cy + t * dy
+
+    # Roll tick marks on the outer edge of the square
+    for angle in range(-90, 91, 30):
+        # Convert to the same coordinate system used by the other gauges
+        a = angle - 90          # so 0° is at the top
+        length = major_len if angle in (-90, 0, 90) else minor_len
+        x1, y1 = edge_point(a, inset=1)
+        x2, y2 = edge_point(a, inset=length)
         horizoncanvas.create_line(
             x1, y1, x2, y2,
-            fill="black",
-            width=2
+            fill=textcolor, width=tick_width, tags="gauge_text"
         )
-    horizoncanvas.create_oval( # center dot
-        cx-2,
-        cy-2,
-        cx+2,
-        cy+2,
-        fill="black",
-        outline="black"
+
+    # Center reference dot
+    horizoncanvas.create_oval(
+        cx-3, cy-3, cx+3, cy+3,
+        fill="white", outline="black"
     )
-    horizonline = horizoncanvas.create_line( # horizon line
+
+    # Horizon line (will be moved by updatehorizon)
+    horizonline = horizoncanvas.create_line(
         0, 0, 0, 0,
-        fill="lime",
-        width=10
+        fill="lime", width=8, capstyle="round"
     )
+
+    # Pitch / Roll text at the bottom (same style as other gauges)
     pitchtext = horizoncanvas.create_text(
-        cx,
-        h-40,
-        text="P:0°",
-        fill="black",
-        font=("Helvetica", "16")
-    )
+        cx - half_w * 0.35, cy + half_h * 0.62,
+        text="", fill=textcolor, font=value_font, tags="gauge_text")
+
+    horizoncanvas.create_text(
+        cx - half_w * 0.35, cy + half_h * 0.78,
+        text="Pitch", fill=textcolor, font=desc_font, tags="gauge_text")
+
     rolltext = horizoncanvas.create_text(
-        cx,
-        h-20,
-        text="R:0°",
-        fill="black",
-        font=("Helvetica", "16")
-    )
+        cx + half_w * 0.35, cy + half_h * 0.62,
+        text="", fill=textcolor, font=value_font, tags="gauge_text")
 
-def setuptachometer(parent, row, column): # Tachometer
-    global tachometer
-    global engineneedle
-    global transneedle
-    global tachometerarc
-    w = 200
-    h = 175
-    cx = w / 2
-    cy = h / 2
-    radius = 85
-    tachometer = Canvas(parent,
-        width=w,
-        height=h)
-    tachometer.grid(row=row, column=column)
-    tachometer.create_oval(cx-radius, cy-radius, # outer ring
-        cx+radius, cy+radius,
-        outline="black",
-        fill="white",
-        width=2,
-        tags="gauge")
-    for rpm in range(0, 7001, 500): # tick marks
-        angle = math.radians(-210 + (rpm/7000.0)*240)
-        x1 = cx + (radius-6)*math.cos(angle)
-        y1 = cy + (radius-6)*math.sin(angle)
-        if rpm % 1000 == 0:
-            x2 = cx + (radius-18)*math.cos(angle)
-            y2 = cy + (radius-18)*math.sin(angle)
-        else:
-            x2 = cx + (radius-12)*math.cos(angle)
-            y2 = cy + (radius-12)*math.sin(angle)
-        tachometer.create_line(x1,y1,x2,y2,
-                       fill="black",
-                       width=2)
-    for rpm in range(0,8): # labels
-        angle = math.radians(-210 + rpm*(240/7))
-        tx = cx + (radius-32)*math.cos(angle)
-        ty = cy + (radius-32)*math.sin(angle)
-        tachometer.create_text(tx,
-             ty,
-             text=str(rpm),
-             fill="black",
-             font=("Arial",10,"bold"))
-    tachometerarc = tachometer.create_arc( # difference arc
-        cx-radius,
-        cy-radius,
-        cx+radius,
-        cy+radius,
-        start=0,
-        extent=0,
-        style=ARC,
-        width=10,
-        fill="",
-        outline=""
-        )
-    tachometer.create_text(cx, # title text
-        cy+48,
-        text="RPM x1000",
-        fill="black",
-        font=("Arial",10))
-    engineneedle = tachometer.create_line( # engine RPM needle
-        cx, cy,
-        cx,
-        cy-radius+20,
-        fill="black",
-        width=10,
-        capstyle=ROUND
-        )
-    transneedle = tachometer.create_line( # transmission input RPM needle
-        cx, cy,
-        cx,
-        cy-radius+28,
-        fill="deepskyblue",
-        width=8,
-        capstyle=ROUND
-        )
-
+    horizoncanvas.create_text(
+        cx + half_w * 0.35, cy + half_h * 0.78,
+        text="Roll", fill=textcolor, font=desc_font, tags="gauge_text")
+    
 # Setup the graphics window
-root = Tk()
+root = tk.Tk()
 if args.wide:
     root.geometry("1920x480+0+0")
 else:
@@ -1169,135 +1198,142 @@ if args.fullscreen:
     
 
 # Setup the button row
-buttonframe=Frame(root)
-buttonframe.configure()
-buttonframe.pack(side=BOTTOM, fill="x")
+buttonframe=tk.Canvas(
+        root,
+        bg=backgroundcolor,
+        highlightthickness=0)
+buttonframe.pack(side=tk.RIGHT, fill="y")
 
-cambutton = Button(
-    buttonframe, text="CAMERA", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=lambda: togglePage(4))
-cambutton.pack(side=LEFT)
-acbutton = Button(
+#cambutton = tk.Button(
+#    buttonframe, text="CAMERA", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=lambda: togglePage(4))
+#cambutton.pack(side=tk.RIGHT)
+acbutton = tk.Button(
     buttonframe, text="OTHER", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=lambda: togglePage(3))
-acbutton.pack(side=LEFT)
-batterybutton = Button(
-    buttonframe, text="BATTERY", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=lambda: togglePage(2))
-batterybutton.pack(side=LEFT)
-dumpbutton = Button(
+acbutton.pack(side=tk.TOP)
+#batterybutton = tk.Button(
+#    buttonframe, text="BATTERY", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=lambda: togglePage(2))
+#batterybutton.pack(side=tk.LEFT)
+dumpbutton = tk.Button(
     buttonframe, text="CANDUMP", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=candump)
-dumpbutton.pack(side=LEFT)
-darkbutton = Button(
-    buttonframe, text="DARK", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=toggleDark)
-darkbutton.pack(side=LEFT)
-quitbutton = Button(
+dumpbutton.pack()
+#darkbutton = tk.Button(
+#    buttonframe, text="DARK", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=toggleDark)
+#darkbutton.pack(side=tk.TOP)
+quitbutton = tk.Button(
     buttonframe, text="QUIT", fg="red", activeforeground="red", font=("Helvetica", "16"), highlightthickness=3, highlightbackground="grey", height=2, width=7, command=quitprogram)
-quitbutton.pack(side=LEFT)
-screenoffbutton = Button(
+quitbutton.pack()
+screenoffbutton = tk.Button(
     buttonframe, text="Screen OFF", fg="red", activeforeground="red", font=("Helvetica", "16"), wraplength=100, highlightthickness=3, highlightbackground="grey", height=2, width=7, command=blankscreen)
-screenoffbutton.pack(side=LEFT)
+screenoffbutton.pack()
 
 
 # Setup the text row
-textframe=Frame(root)
-textframe.pack(side=BOTTOM, fill="x")
+textframe=tk.Canvas(
+        root,
+        bg=backgroundcolor,
+        highlightthickness=0)
+textframe.pack(side=tk.BOTTOM, fill="x")
 
-text1dsc = Label(textframe, text="MPH", font=("Helvetica", "16"))
-text1dsc.pack(side=LEFT)
-text1label = Label(textframe, font=("Helvetica", "16"), width=5)
-text1label.pack(side=LEFT)
+text1dsc = tk.Label(textframe, text="MPH", font=text_font)
+text1dsc.pack(side=tk.LEFT)
+text1label = tk.Label(textframe, font=text_font, width=5)
+text1label.pack(side=tk.LEFT)
 
-text2dsc = Label(textframe, text="Batt V", font=("Helvetica", "16"))
-text2dsc.pack(side=LEFT)
-text2label = Label(textframe, font=("Helvetica", "16"), width=5)
-text2label.pack(side=LEFT)
+text2dsc = tk.Label(textframe, text="Batt V", font=text_font)
+text2dsc.pack(side=tk.LEFT)
+text2label = tk.Label(textframe, font=text_font, width=5)
+text2label.pack(side=tk.LEFT)
 
-text3dsc = Label(textframe, text="Select", font=("Helvetica", "16"))
-text3dsc.pack(side=LEFT)
-text3label = Label(textframe, font=("Helvetica", "16"), width=5)
-text3label.pack(side=LEFT)
+text3dsc = tk.Label(textframe, text="Select", font=text_font)
+text3dsc.pack(side=tk.LEFT)
+text3label = tk.Label(textframe, font=text_font, width=5)
+text3label.pack(side=tk.LEFT)
 
-text4dsc = Label(textframe, text="Current", font=("Helvetica", "16"))
-text4dsc.pack(side=LEFT)
-text4label = Label(textframe, font=("Helvetica", "16"), width=5)
-text4label.pack(side=LEFT)
+text4dsc = tk.Label(textframe, text="Current", font=text_font)
+text4dsc.pack(side=tk.LEFT)
+text4label = tk.Label(textframe, font=text_font, width=5)
+text4label.pack(side=tk.LEFT)
 
-text5dsc = Label(textframe, text="PMax", font=("Helvetica", "16"))
-text5dsc.pack(side=LEFT)
-text5label = Label(textframe, font=("Helvetica", "16"), width=5)
-text5label.pack(side=LEFT)
+text5dsc = tk.Label(textframe, text="PMax", font=text_font)
+text5dsc.pack(side=tk.LEFT)
+text5label = tk.Label(textframe, font=text_font, width=5)
+text5label.pack(side=tk.LEFT)
 
-text6dsc = Label(textframe, text="Live KW", font=("Helvetica", "16"))
-text6dsc.pack(side=LEFT)
-text6label = Label(textframe, font=("Helvetica", "16"), width=5)
-text6label.pack(side=LEFT)
+text6dsc = tk.Label(textframe, text="Live KW", font=text_font)
+text6dsc.pack(side=tk.LEFT)
+text6label = tk.Label(textframe, font=text_font, width=5)
+text6label.pack(side=tk.LEFT)
 
-textframe2=Frame(root)
-textframe2.pack(side=BOTTOM, fill="x")
+textframe2=tk.Frame(root)
+textframe2.pack(side=tk.BOTTOM, fill="x")
 
-text7dsc = Label(textframe2, text="CoolT", font=("Helvetica", "16"))
-text7dsc.pack(side=LEFT)
-text7label = Label(textframe2, font=("Helvetica", "16"), width=5)
-text7label.pack(side=LEFT)
+text7dsc = tk.Label(textframe2, text="CoolT", font=text_font)
+text7dsc.pack(side=tk.LEFT)
+text7label = tk.Label(textframe2, font=text_font, width=5)
+text7label.pack(side=tk.LEFT)
 
-text8dsc = Label(textframe2, text="PsTemp", font=("Helvetica", "16"))
-text8dsc.pack(side=LEFT)
-text8label = Label(textframe2, font=("Helvetica", "16"), width=5)
-text8label.pack(side=LEFT)
+text8dsc = tk.Label(textframe2, text="PsTemp", font=text_font)
+text8dsc.pack(side=tk.LEFT)
+text8label = tk.Label(textframe2, font=text_font, width=5)
+text8label.pack(side=tk.LEFT)
 
-text9dsc = Label(textframe2, text="IAT", font=("Helvetica", "16"))
-text9dsc.pack(side=LEFT)
-text9label = Label(textframe2, font=("Helvetica", "16"), width=5)
-text9label.pack(side=LEFT)
+text9dsc = tk.Label(textframe2, text="IAT", font=text_font)
+text9dsc.pack(side=tk.LEFT)
+text9label = tk.Label(textframe2, font=text_font, width=5)
+text9label.pack(side=tk.LEFT)
 
-text10dsc = Label(textframe2, text="MAP", font=("Helvetica", "16"))
-text10dsc.pack(side=LEFT)
-text10label = Label(textframe2, font=("Helvetica", "16"), width=5)
-text10label.pack(side=LEFT)
+text10dsc = tk.Label(textframe2, text="MAP", font=text_font)
+text10dsc.pack(side=tk.LEFT)
+text10label = tk.Label(textframe2, font=text_font, width=5)
+text10label.pack(side=tk.LEFT)
 
-text11dsc = Label(textframe2, text="Oil", font=("Helvetica", "16"))
-text11dsc.pack(side=LEFT)
-text11label = Label(textframe2, font=("Helvetica", "16"), width=5)
-text11label.pack(side=LEFT)
+text11dsc = tk.Label(textframe2, text="Oil", font=text_font)
+text11dsc.pack(side=tk.LEFT)
+text11label = tk.Label(textframe2, font=text_font, width=5)
+text11label.pack(side=tk.LEFT)
 
-text12dsc = Label(textframe2, text="OilPres", font=("Helvetica", "16"))
-text12dsc.pack(side=LEFT)
-text12label = Label(textframe2, font=("Helvetica", "16"), width=5)
-text12label.pack(side=LEFT)
+text12dsc = tk.Label(textframe2, text="OilPres", font=text_font)
+text12dsc.pack(side=tk.LEFT)
+text12label = tk.Label(textframe2, font=text_font, width=5)
+text12label.pack(side=tk.LEFT)
 
 
 # Setup the gauge frame
-gaugeframe = Frame(root)
-gaugeframe.pack(side=TOP, fill="x")
-gaugeframe.configure(bg='black')
+gaugeframe = tk.Canvas(
+        root,
+        bg=backgroundcolor,
+        highlightthickness=0)
+gaugeframe.pack(side=tk.TOP, fill="both")
 
 setupgauges()
+#gauge7 = tk.Canvas(gaugeframe, width=gaugew, height=gaugeh)
+#gauge7.grid(row=1, column=5)
+#setuptachometer(gauge7,row=1, column=5)
 
-gauge7 = Canvas(gaugeframe, width=200, height=175)
-gauge7.grid(row=2, column=3)
-setuptachometer(gauge7,row=2, column=3)
-
-gauge8 = Canvas(gaugeframe, width=200, height=175)
-gauge8.grid(row=2, column=4)
-setuphorizondisplay(gauge8,row=2, column=4)
+gauge8 = tk.Canvas(gaugeframe, width=gaugew, height=gaugeh)
+gauge8.grid(row=1, column=6)
+setuphorizondisplay(gauge8,row=1, column=6)
 
 
 # Setup battery frame
-batteryframe = Frame(root)
-batterycanvas = Canvas(
-    batteryframe,
+batteryframe = tk.Canvas(
+    root,
     width=800,
     height=350,
     highlightthickness=0)
+batteryframe.pack(side=tk.TOP, fill="both")
+
 batterylabels = [
     label
     for canid, _, signals in monitorlist
     if 0x4A0 <= canid <= 0x4A2
-    for label, _, _, _, _, _, _ in signals
+    for label, _, _, _, _, _, _, _, _ in signals
 ]
-batterycanvas.create_text(
+batteryframe.create_text(
         400,
         20,
         text="4xe HV Battery Voltages",
-        fill="black",
+        fill=textcolor,
         tags="text",
         font=("Helvetica", "20", "bold"))
 packlabels = []
@@ -1305,36 +1341,37 @@ for i in range(8):
     x = 75 + (i % 8) * 90
     y = 55 + (i // 8) * 44
     # Pack title
-    batterycanvas.create_text(
+    batteryframe.create_text(
         x,
         y,
         text=f"Pack {i+1}",
         tags="text",
+        fill=textcolor,
         font=("Arial",12,"bold")
     )
     # Average voltage
-    lbl = Label(
-        batterycanvas,
+    lbl = tk.Label(
+        batteryframe,
         text="00.0",
         width=6,
         font=("Courier",14,"bold")
     )
-    batterycanvas.create_window(
+    batteryframe.create_window(
         x,
         y + 24,
         window=lbl
     )
     packlabels.append(lbl)
-batterycanvas.create_text(
+batteryframe.create_text(
         400,
         150,
         text="4xe HV Battery Temperatures",
-        fill="black",
+        fill=textcolor,
         tags="text",
         font=("Helvetica", "20", "bold"))
 for i in range(18):
         x = 30 + (i * 41)
-        bar = batterycanvas.create_rectangle(
+        bar = batteryframe.create_rectangle(
             x,
             280,
             x + 30,
@@ -1343,91 +1380,94 @@ for i in range(18):
             outline="white",
             width=2)
         batterybars.append(bar)
-        temptext = batterycanvas.create_text(
+        temptext = batteryframe.create_text(
             x + 14,
             240,
             text="0°",
-            fill="black",
+            fill=textcolor,
             tags="text",
             font=("Helvetica", "10", "bold"))
         batterytexts.append(temptext)
-        label = batterycanvas.create_text(
+        label = batteryframe.create_text(
             x + 8,
             320,
             text=batterylabels[i],
-            fill="black",
+            fill=textcolor,
             tags="text",
             angle=45,
             font=("Helvetica", "8"))
         batterylabelsdrawn.append(label)
-batterycanvas.pack(fill="both", expand=True)
-
+batteryframe.pack_forget()
 
 # Setup the AC frame
-acframe = Frame(root)
-accanvas = Canvas(
-    acframe,
+acframe = tk.Canvas(
+    root,
     width=800,
     height=350,
     highlightthickness=0)
-accanvas.pack(side=TOP)
-maxacbutton = Button(
-    accanvas, text="MAX AC", fg="red", activeforeground="red", bg="black", activebackground="black", font=("Helvetica", "16"), height=2, width=7, command=maxac)
+acframe.pack(side=tk.TOP)
+
+maxacbutton = tk.Button(
+    acframe, text="MAX AC", fg="red", activeforeground="red", bg="black", activebackground="black", font=("Helvetica", "16"), height=2, width=7, command=maxac)
 maxacbutton.grid(row=1, column=1)
-syncacbutton = Button(
-    accanvas, text="SYNC AC", fg="red", activeforeground="red", bg="black", activebackground="black", font=("Helvetica", "16"), height=2, width=7, command=synchvac)
+syncacbutton = tk.Button(
+    acframe, text="SYNC AC", fg="red", activeforeground="red", bg="black", activebackground="black", font=("Helvetica", "16"), height=2, width=7, command=synchvac)
 syncacbutton.grid(row=1, column=2)
 if args.vcan:
-    gpslinkbutton = Button(
-        accanvas, text="GPS Link", fg="red", activeforeground="red", bg="black", activebackground="black", font=("Helvetica", "16"), height=2, width=7, command=gpslink)
+    gpslinkbutton = tk.Button(
+        acframe, text="GPS Link", fg="red", activeforeground="red", bg="black", activebackground="black", font=("Helvetica", "16"), height=2, width=7, command=gpslink)
     gpslinkbutton.grid(row=1, column=5)
 
-actext1dsc = Label(accanvas, text="ACMode", font=("Helvetica", "16"))
+actext1dsc = tk.Label(acframe, text="ACMode", font=("Helvetica", "16"))
 actext1dsc.grid(row=2, column=1)
-actext1label = Label(accanvas, font=("Helvetica", "16"), width=5)
+actext1label = tk.Label(acframe, font=("Helvetica", "16"), width=5)
 actext1label.grid(row=3, column=1)
 
-actext2dsc = Label(accanvas, text="Unknown T", font=("Helvetica", "16"))
+actext2dsc = tk.Label(acframe, text="Unknown T", font=("Helvetica", "16"))
 actext2dsc.grid(row=2, column=2)
-actext2label = Label(accanvas, font=("Helvetica", "16"), width=5)
+actext2label = tk.Label(acframe, font=("Helvetica", "16"), width=5)
 actext2label.grid(row=3, column=2)
 
-actext3dsc = Label(accanvas, text="Unknown", font=("Helvetica", "16"))
+actext3dsc = tk.Label(acframe, text="Unknown", font=("Helvetica", "16"))
 actext3dsc.grid(row=2, column=3)
-actext3label = Label(accanvas, font=("Helvetica", "16"), width=5)
+actext3label = tk.Label(acframe, font=("Helvetica", "16"), width=5)
 actext3label.grid(row=3, column=3)
 
-actext4dsc = Label(accanvas, text="Lat", font=("Helvetica", "16"))
+actext4dsc = tk.Label(acframe, text="Lat", font=("Helvetica", "16"))
 actext4dsc.grid(row=2, column=4)
-actext4label = Label(accanvas, font=("Helvetica", "16"), width=10)
+actext4label = tk.Label(acframe, font=("Helvetica", "16"), width=10)
 actext4label.grid(row=3, column=4)
 
-actext5dsc = Label(accanvas, text="Long", font=("Helvetica", "16"))
+actext5dsc = tk.Label(acframe, text="Long", font=("Helvetica", "16"))
 actext5dsc.grid(row=2, column=5)
-actext5label = Label(accanvas, font=("Helvetica", "16"), width=10)
+actext5label = tk.Label(acframe, font=("Helvetica", "16"), width=10)
 actext5label.grid(row=3, column=5)
 
-honkbutton = Button(acframe, text="HONK", command=honk, width=5)
-honkbutton.pack(side=TOP, padx=10)
-
-tirefill=Canvas(acframe,
+tirefill=tk.Canvas(acframe,
     width=400,
     height=150)
-tirefill.pack(side=BOTTOM)
-tireset = IntVar(value=35)
+tirefill.grid(row=4, column=1)
+tireset = tk.IntVar(value=35)
 
-tirelabel = Label(tirefill, textvariable=tireset, font=("Arial", 24))
+tirelabel = tk.Label(tirefill, textvariable=tireset, font=("Arial", 24))
 tirelabel.pack(pady=20)
 
-btn_inc = Button(tirefill, text="+", command=tireincrease, width=5)
-btn_inc.pack(side=LEFT, padx=10)
+btn_inc = tk.Button(tirefill, text="+", command=tireincrease, width=5)
+btn_inc.pack(side=tk.LEFT, padx=10)
 
-btn_dec = Button(tirefill, text="-", command=tiredecrease, width=5)
-btn_dec.pack(side=RIGHT, padx=10)
+btn_dec = tk.Button(tirefill, text="-", command=tiredecrease, width=5)
+btn_dec.pack(side=tk.RIGHT, padx=10)
 
-btn_set = Button(tirefill, text="enable", command=tireenable, width=10)
-btn_set.pack(side=RIGHT, padx=10)
+btn_set = tk.Button(tirefill, text="enable", command=tireenable, width=10)
+btn_set.pack(side=tk.RIGHT, padx=10)
 
+honkbutton = tk.Button(tirefill, text="HONK", command=honk, width=5)
+honkbutton.pack(side=tk.TOP, padx=10)
+
+root.tk_setPalette(background=backgroundcolor, foreground=textcolor,
+    activeBackground=backgroundcolor, activeForeground=textcolor)
+
+acframe.pack_forget()
 
 # Queue every single message received from the canbus
 gui_queue = queue.Queue()
@@ -1438,7 +1478,7 @@ def newmsg(msg):
   for monitor in monitorlist:
    if msg.arbitration_id == monitor[0] and msg.channel == monitor[1]:
     for detail in monitor[2]:
-     name, decoder, callbk, decoder_args, gauge, minimum, maximum = detail
+     name, decoder, callbk, decoder_args, gauge, minimum, maximum, yellow, red = detail
      value = decoder(msg.data, *decoder_args)
      gui_queue.put((callbk, value, gauge))
 
